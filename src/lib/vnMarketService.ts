@@ -26,6 +26,7 @@ const WHALE_SCAN_PRIORITY_SYMBOLS = [
   "PNJ", "GEX", "GEE", "NVB", "NVL", "DIG", "DXG", "PDR", "KBC", "DGC",
   "BSR", "PVS", "PVD", "GAS", "PLX", "VJC", "HVN", "LPB", "EIB", "TPB",
   "VIB", "MSN", "GVR", "GMD", "HAH", "CTR", "VRE", "HCM", "MBS", "SHS",
+  "HSG", "NKG", "NLG", "KDH", "IDC", "SZC", "CII", "CTD", "FRT", "POW",
 ];
 
 let whalesCache: {
@@ -89,7 +90,7 @@ export async function scanRealWhales1M(extraSymbols: string[] = []): Promise<{
   }
 
   const symbolSet = new Set<string>([...extraSymbols.map((s) => s.toUpperCase()), ...WHALE_SCAN_PRIORITY_SYMBOLS]);
-  const symbols = Array.from(symbolSet).slice(0, 52);
+  const symbols = Array.from(symbolSet).slice(0, 64);
 
   const to = Math.floor(Date.now() / 1000);
   // Look back 4 days so weekends / pre-open still show the latest full VN trading session
@@ -188,7 +189,7 @@ export async function scanRealWhales1M(extraSymbols: string[] = []): Promise<{
     return b.valueBillion - a.valueBillion;
   });
 
-  const sliced = orders.slice(0, 150);
+  const sliced = orders.slice(0, 350);
   whalesCache = {
     at: Date.now(),
     sessionDate: latestSessionDate,
@@ -392,15 +393,55 @@ function extrapolateFullMarketBreadth(universeBreadth: MarketBreadth): MarketBre
 
 interface VpsBoardItem {
   sym?: string;
-  c?: number;
-  f?: number;
-  r?: number;
-  lastPrice?: number;
-  lot?: number;
-  highPrice?: number;
-  lowPrice?: number;
-  fBVol?: number;
-  fSVol?: number;
+  c?: number | string;
+  f?: number | string;
+  r?: number | string;
+  lastPrice?: number | string;
+  lot?: number | string;
+  highPrice?: number | string;
+  lowPrice?: number | string;
+  fBVol?: number | string;
+  fBValue?: number | string;
+  fSVol?: number | string;
+  fSVolume?: number | string;
+  fSValue?: number | string;
+}
+
+interface VpsIndexDetail {
+  mc?: string;
+  cIndex?: number;
+  oIndex?: number;
+  vol?: number;
+  value?: number;
+  time?: string;
+  status?: string;
+  ot?: string;
+}
+
+async function fetchVpsIndices(): Promise<{ vnIndex: VpsIndexDetail | null; vn30: VpsIndexDetail | null }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetch("https://bgapidatafeed.vps.com.vn/getlistindexdetail/10,11", {
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      },
+      cache: "no-store",
+    });
+    if (!res.ok) return { vnIndex: null, vn30: null };
+    const arr = (await res.json()) as VpsIndexDetail[];
+    if (!Array.isArray(arr)) return { vnIndex: null, vn30: null };
+    return {
+      vnIndex: arr.find((x) => String(x.mc) === "10") ?? null,
+      vn30: arr.find((x) => String(x.mc) === "11") ?? null,
+    };
+  } catch {
+    return { vnIndex: null, vn30: null };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function fetchVpsChunk(symbols: string[]): Promise<VpsBoardItem[]> {
@@ -519,15 +560,125 @@ function generateInitialWhales(stocks: StockQuote[]): WhaleOrder[] {
   return orders;
 }
 
-function buildDerivativesState(liveF1m?: VpsBoardItem | null): DerivativesState {
-  const refPrice = liveF1m?.r && liveF1m.r > 500 ? liveF1m.r : 1754.0;
+function buildDerivativesState(
+  f1mHist: VpsHistoryResponse | null,
+  vn30Index: VpsIndexDetail | null
+): DerivativesState {
+  const tArr = f1mHist?.t ?? [];
+  const oArr = f1mHist?.o ?? [];
+  const hArr = f1mHist?.h ?? [];
+  const lArr = f1mHist?.l ?? [];
+  const cArr = f1mHist?.c ?? [];
+  const vArr = f1mHist?.v ?? [];
+
+  if (tArr.length >= 5) {
+    const latestDate = getVNDateKey(new Date(tArr[tArr.length - 1] * 1000));
+    let prevSessionClose = 0;
+    const sessionIndices: number[] = [];
+
+    for (let i = 0; i < tArr.length; i++) {
+      const dKey = getVNDateKey(new Date(tArr[i] * 1000));
+      if (dKey === latestDate) {
+        sessionIndices.push(i);
+      } else {
+        const cVal = Number(cArr[i]);
+        if (Number.isFinite(cVal) && cVal > 500) prevSessionClose = cVal;
+      }
+    }
+
+    if (sessionIndices.length > 0) {
+      const lastIdx = sessionIndices[sessionIndices.length - 1];
+      const firstIdx = sessionIndices[0];
+      const price = Number(Number(cArr[lastIdx]).toFixed(1));
+      const refPrice =
+        prevSessionClose > 500
+          ? Number(prevSessionClose.toFixed(1))
+          : Number(Number(oArr[firstIdx]).toFixed(1));
+
+      let high = price;
+      let low = price;
+      let totalVol = 0;
+      let longVol = 0;
+      let shortVol = 0;
+
+      for (const idx of sessionIndices) {
+        const hi = Number(hArr[idx]);
+        const lo = Number(lArr[idx]);
+        const op = Number(oArr[idx]);
+        const cl = Number(cArr[idx]);
+        const vol = Number(vArr[idx] || 0);
+        if (hi > high) high = hi;
+        if (lo < low) low = lo;
+        totalVol += vol;
+        if (cl > op) longVol += vol;
+        else if (cl < op) shortVol += vol;
+        else if (idx > 0 && cl >= Number(cArr[idx - 1])) longVol += vol * 0.55;
+        else shortVol += vol * 0.55;
+      }
+
+      const change = Number((price - refPrice).toFixed(1));
+      const changePct = Number(((change / Math.max(1, refPrice)) * 100).toFixed(2));
+      const vn30Spot =
+        vn30Index?.cIndex && vn30Index.cIndex > 500
+          ? Number(vn30Index.cIndex.toFixed(2))
+          : Number((price - 1.5).toFixed(2));
+      const basis = Number((price - vn30Spot).toFixed(2));
+
+      const volSum = Math.max(1, longVol + shortVol);
+      const longPct = Math.max(15, Math.min(85, Math.round((longVol / volSum) * 100)));
+      const shortPct = 100 - longPct;
+      const status: DerivativesState["status"] =
+        longPct >= 56 ? "LONG MẠNH" : shortPct >= 56 ? "SHORT MẠNH" : "GIẰNG CO";
+
+      // Downsample session 1m bars to ~36 smooth points for the sparkline
+      const wavePoints: { time: string; value: number }[] = [];
+      const stride = Math.max(1, Math.floor(sessionIndices.length / 36));
+      for (let k = 0; k < sessionIndices.length; k += stride) {
+        const idx = sessionIndices[k];
+        wavePoints.push({
+          time: formatTimeHM(new Date(tArr[idx] * 1000)),
+          value: Number(Number(cArr[idx]).toFixed(1)),
+        });
+      }
+      if (wavePoints[wavePoints.length - 1]?.value !== price) {
+        wavePoints.push({
+          time: formatTimeHM(new Date(tArr[lastIdx] * 1000)),
+          value: price,
+        });
+      }
+
+      return {
+        symbol: "VN30F1M",
+        price,
+        refPrice,
+        change,
+        changePct,
+        vn30Spot,
+        basis,
+        status,
+        longPct,
+        shortPct,
+        contractVolume: Math.round(totalVol),
+        rangePoints: Number(Math.max(0.5, high - low).toFixed(1)),
+        high: Number(high.toFixed(1)),
+        low: Number(low.toFixed(1)),
+        intradayWave: wavePoints,
+      };
+    }
+  }
+
+  // Fallback simulator state if VPS history is unreachable
+  const refPrice = vn30Index?.oIndex && vn30Index.oIndex > 500 ? Number(vn30Index.oIndex.toFixed(1)) : 1754.0;
   const price =
-    liveF1m?.lastPrice && liveF1m.lastPrice > 500
-      ? liveF1m.lastPrice
+    vn30Index?.cIndex && vn30Index.cIndex > 500
+      ? Number(vn30Index.cIndex.toFixed(1))
       : Number((refPrice + 3.2 + Math.sin(Date.now() / 20000) * 1.4).toFixed(1));
   const change = Number((price - refPrice).toFixed(1));
   const changePct = Number(((change / refPrice) * 100).toFixed(2));
-  const vn30Spot = Number((price - (change > 2 ? 1.8 : -0.6)).toFixed(1));
+  const vn30Spot =
+    vn30Index?.cIndex && vn30Index.cIndex > 500
+      ? Number(vn30Index.cIndex.toFixed(2))
+      : Number((price - (change > 2 ? 1.8 : -0.6)).toFixed(1));
   const basis = Number((price - vn30Spot).toFixed(2));
 
   const longPct = Math.max(28, Math.min(76, Math.round(50 + change * 2.4)));
@@ -535,21 +686,18 @@ function buildDerivativesState(liveF1m?: VpsBoardItem | null): DerivativesState 
   const status: DerivativesState["status"] =
     longPct >= 58 ? "LONG MẠNH" : shortPct >= 58 ? "SHORT MẠNH" : "GIẰNG CO";
 
-  const high = liveF1m?.highPrice && liveF1m.highPrice > 500 ? liveF1m.highPrice : Number((price + 2.1).toFixed(1));
-  const low = liveF1m?.lowPrice && liveF1m.lowPrice > 500 ? liveF1m.lowPrice : Number((price - 3.3).toFixed(1));
+  const high = Number((price + 2.1).toFixed(1));
+  const low = Number((price - 3.3).toFixed(1));
   const rangePoints = Number(Math.max(1.2, high - low).toFixed(1));
-  const contractVolume =
-    liveF1m?.lot && liveF1m.lot > 0 ? liveF1m.lot : 124500 + Math.round((Date.now() / 3000) % 5000);
+  const contractVolume = 124500 + Math.round((Date.now() / 3000) % 5000);
 
-  // Build 24 intraday wave points in GMT+7
   const intradayWave = [];
   const now = Date.now();
-  let cursor = refPrice - 0.8;
   for (let i = 23; i >= 0; i--) {
     const t = new Date(now - i * 60_000);
     const label = formatTimeHM(t);
     const waveDelta = Math.sin(i * 0.55) * 1.1 + (23 - i) * ((price - refPrice) / 24);
-    cursor = i === 0 ? price : Number((refPrice + waveDelta).toFixed(1));
+    const cursor = i === 0 ? price : Number((refPrice + waveDelta).toFixed(1));
     intradayWave.push({ time: label, value: cursor });
   }
 
@@ -581,9 +729,13 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
         chunks.push(symbols.slice(i, i + 45));
       }
 
-      const [boardChunks, derivChunk] = await Promise.all([
+      const toSec = Math.floor(Date.now() / 1000);
+      const fromSec = toSec - 4 * 86400;
+
+      const [boardChunks, f1mHist, indices] = await Promise.all([
         Promise.all(chunks.map((c) => fetchVpsChunk(c))),
-        fetchVpsChunk(["VN30F1M"]),
+        fetchVps1mHistory("VN30F1M", fromSec, toSec),
+        fetchVpsIndices(),
       ]);
 
       const flat = boardChunks.flat();
@@ -596,7 +748,7 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
       let validCount = 0;
       for (const seed of VN_STOCK_UNIVERSE) {
         const live = liveMap.get(seed.symbol);
-        if (live && ((live.lastPrice ?? 0) > 0 || (live.r ?? 0) > 0)) {
+        if (live && (Number(live.lastPrice ?? 0) > 0 || Number(live.r ?? 0) > 0)) {
           validCount++;
         }
       }
@@ -605,16 +757,28 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
         const stocks = VN_STOCK_UNIVERSE.map((seed) => {
           const live = liveMap.get(seed.symbol);
           const band = getExchangeBand(seed.exchange);
-          const ref = live?.r && live.r > 0 ? live.r : seed.basePrice;
-          const last = live?.lastPrice && live.lastPrice > 0 ? live.lastPrice : ref;
-          const ceil = live?.c && live.c > 0 ? live.c : roundPrice(ref * (1 + band));
-          const floor = live?.f && live.f > 0 ? live.f : roundPrice(ref * (1 - band));
+          const ref = Number(live?.r) > 0 ? Number(live?.r) : seed.basePrice;
+          const last = Number(live?.lastPrice) > 0 ? Number(live?.lastPrice) : ref;
+          const ceil = Number(live?.c) > 0 ? Number(live?.c) : roundPrice(ref * (1 + band));
+          const floor = Number(live?.f) > 0 ? Number(live?.f) : roundPrice(ref * (1 - band));
           // VPS `lot` is in units of 10 shares on HOSE/HNX board feed
-          const vol = live?.lot && live.lot > 0 ? live.lot * 10 : Math.round(seed.avgVol10d * 0.35);
-          const fNetBillion =
-            typeof live?.fBVol === "number" && typeof live?.fSVol === "number"
-              ? ((live.fBVol - live.fSVol) * last) / 1_000_000
-              : undefined;
+          const vol = Number(live?.lot) > 0 ? Number(live?.lot) * 10 : Math.round(seed.avgVol10d * 0.35);
+          const highNum = Number(live?.highPrice);
+          const lowNum = Number(live?.lowPrice);
+
+          // Real foreign net value (Billion VND) from VPS fBValue & fSValue (or fBVol & fSVolume)
+          let fNetBillion: number | undefined;
+          const fBVal = Number(live?.fBValue);
+          const fSVal = Number(live?.fSValue);
+          if (Number.isFinite(fBVal) && Number.isFinite(fSVal) && (fBVal > 0 || fSVal > 0)) {
+            fNetBillion = (fBVal - fSVal) / 1_000_000;
+          } else {
+            const fBV = Number(live?.fBVol);
+            const fSV = Number(live?.fSVolume ?? live?.fSVol);
+            if (Number.isFinite(fBV) && Number.isFinite(fSV) && (fBV > 0 || fSV > 0)) {
+              fNetBillion = ((fBV - fSV) * 10 * last) / 1_000_000;
+            }
+          }
 
           return buildQuoteFromValues(
             seed,
@@ -623,14 +787,13 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
             ceil,
             floor,
             vol,
-            live?.highPrice,
-            live?.lowPrice,
+            Number.isFinite(highNum) && highNum > 0 ? highNum : undefined,
+            Number.isFinite(lowNum) && lowNum > 0 ? lowNum : undefined,
             fNetBillion
           );
         });
 
         const universeBreadth = computeBreadth(stocks);
-        // Use cached real 1M whales if already warm; otherwise client fetches /api/whales immediately
         const cachedWhales = whalesCache && Date.now() - whalesCache.at < 60_000 ? whalesCache.orders : [];
         return {
           timestamp: new Date().toISOString(),
@@ -639,7 +802,7 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
           stocks,
           universeBreadth,
           fullMarketBreadth: extrapolateFullMarketBreadth(universeBreadth),
-          derivatives: buildDerivativesState(derivChunk[0]),
+          derivatives: buildDerivativesState(f1mHist, indices.vn30),
           whales: cachedWhales,
         };
       }
@@ -658,7 +821,7 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
     stocks,
     universeBreadth,
     fullMarketBreadth: extrapolateFullMarketBreadth(universeBreadth),
-    derivatives: buildDerivativesState(null),
+    derivatives: buildDerivativesState(null, null),
     whales: generateInitialWhales(stocks),
   };
 }
