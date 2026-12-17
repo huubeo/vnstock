@@ -41,6 +41,11 @@ export default function TaCockpitApp({ initialSnapshot }: TaCockpitAppProps) {
     initialSnapshot.derivatives
   );
   const [whales, setWhales] = useState<WhaleOrder[]>(initialSnapshot.whales);
+  const [whaleSource, setWhaleSource] = useState<"LIVE_1M" | "MOCK_SIMULATOR">(
+    initialSnapshot.source === "LIVE_API" ? "LIVE_1M" : "MOCK_SIMULATOR"
+  );
+  const [whaleSessionDate, setWhaleSessionDate] = useState<string>("");
+  const [isLoadingWhales, setIsLoadingWhales] = useState<boolean>(false);
 
   const [source, setSource] = useState<"LIVE_API" | "MOCK_SIMULATOR">(
     initialSnapshot.source
@@ -160,7 +165,32 @@ export default function TaCockpitApp({ initialSnapshot }: TaCockpitAppProps) {
     };
   }, [fitToScreen]);
 
-  // Fetch snapshot from backend API proxy with real tick diff & real whale detection
+  // Fetch real 1-minute intraday whale bars (> 3 Billion VND) in GMT+7 from VPS
+  const fetchRealWhales = useCallback(async (extraSymbols?: string[]) => {
+    setIsLoadingWhales(true);
+    try {
+      const qs =
+        extraSymbols && extraSymbols.length > 0
+          ? `?symbols=${encodeURIComponent(extraSymbols.slice(0, 12).join(","))}`
+          : "";
+      const res = await fetch(`/api/whales${qs}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const json = await res.json();
+      if (Array.isArray(json.orders)) {
+        setWhales(json.orders);
+        setWhaleSource(json.source === "LIVE_1M" ? "LIVE_1M" : "MOCK_SIMULATOR");
+        if (typeof json.sessionDate === "string") {
+          setWhaleSessionDate(json.sessionDate);
+        }
+      }
+    } catch {
+      // keep existing orders
+    } finally {
+      setIsLoadingWhales(false);
+    }
+  }, []);
+
+  // Fetch snapshot from backend API proxy with real tick diff
   const fetchSnapshot = useCallback(
     async (preferMockFlag: boolean) => {
       setIsRefreshing(true);
@@ -174,49 +204,15 @@ export default function TaCockpitApp({ initialSnapshot }: TaCockpitAppProps) {
 
         setStocks((prevStocks) => {
           const prevMap = new Map(prevStocks.map((s) => [s.symbol, s]));
-          const detectedWhales: WhaleOrder[] = [];
-          const now = new Date();
-          const nowStr = formatTimeHMS(now);
-
-          const merged = data.stocks.map((nextItem) => {
+          return data.stocks.map((nextItem) => {
             const old = prevMap.get(nextItem.symbol);
             let tickDir: "up" | "down" | null = null;
-
             if (old) {
               if (nextItem.price > old.price) tickDir = "up";
               else if (nextItem.price < old.price) tickDir = "down";
-
-              // Detect real large matched volume surge (>= 3 Billion VND) between live polls
-              if (data.source === "LIVE_API") {
-                const deltaVol = nextItem.volume - old.volume;
-                const deltaValBillion = (deltaVol * nextItem.price) / 1_000_000;
-                if (deltaVol > 0 && deltaValBillion >= 3.0) {
-                  detectedWhales.push({
-                    id: `live-wh-${now.getTime()}-${nextItem.symbol}`,
-                    time: nowStr,
-                    timestamp: now.getTime(),
-                    symbol: nextItem.symbol,
-                    side:
-                      nextItem.price >= old.price && nextItem.changePct >= 0
-                        ? "BUY"
-                        : "SELL",
-                    volume: deltaVol,
-                    price: nextItem.price,
-                    valueBillion: Number(deltaValBillion.toFixed(2)),
-                    isHuge500k: deltaVol >= 500_000,
-                  });
-                }
-              }
             }
-
             return { ...nextItem, lastTickDir: tickDir };
           });
-
-          if (detectedWhales.length > 0) {
-            setWhales((wPrev) => [...detectedWhales, ...wPrev].slice(0, 100));
-          }
-
-          return merged;
         });
 
         setUniverseBreadth(data.universeBreadth);
@@ -224,6 +220,10 @@ export default function TaCockpitApp({ initialSnapshot }: TaCockpitAppProps) {
         setDerivatives(data.derivatives);
         setSource(data.source);
         setSourceDetail(data.sourceDetail);
+        if (data.source === "MOCK_SIMULATOR" && preferMockFlag) {
+          setWhales(data.whales);
+          setWhaleSource("MOCK_SIMULATOR");
+        }
         setLiveTime(formatTimeHMS());
       } catch {
         // Keep existing state seamlessly
@@ -234,7 +234,14 @@ export default function TaCockpitApp({ initialSnapshot }: TaCockpitAppProps) {
     []
   );
 
-  // Live clock + periodic backend sync (5s for VPS LIVE API, 20s when in simulator)
+  // Initial load of real 1M whales on mount (when not forced to mock)
+  useEffect(() => {
+    if (!forceMock) {
+      fetchRealWhales();
+    }
+  }, [forceMock, fetchRealWhales]);
+
+  // Live clock (GMT+7) + periodic backend sync (5s for VPS LIVE API, 20s for 1M Whales)
   useEffect(() => {
     if (!isLive) return;
     const clockTimer = setInterval(() => {
@@ -246,11 +253,18 @@ export default function TaCockpitApp({ initialSnapshot }: TaCockpitAppProps) {
       fetchSnapshot(forceMock);
     }, pollMs);
 
+    const whaleTimer = !forceMock
+      ? setInterval(() => {
+          fetchRealWhales();
+        }, 20000)
+      : null;
+
     return () => {
       clearInterval(clockTimer);
       clearInterval(apiTimer);
+      if (whaleTimer) clearInterval(whaleTimer);
     };
-  }, [isLive, forceMock, source, fetchSnapshot]);
+  }, [isLive, forceMock, source, fetchSnapshot, fetchRealWhales]);
 
   // Smooth real-time micro-tick simulator ONLY when running in MOCK_SIMULATOR mode
   useEffect(() => {
@@ -637,6 +651,10 @@ export default function TaCockpitApp({ initialSnapshot }: TaCockpitAppProps) {
         <WhaleCockpit
           orders={whales}
           stockMap={stockMap}
+          whaleSource={whaleSource}
+          sessionDate={whaleSessionDate}
+          isLoading={isLoadingWhales}
+          onRefresh={() => fetchRealWhales()}
           onClear={() => setWhales([])}
           onClose={() => setShowWhales(false)}
           onSelectStock={handleOpenChartSymbol}

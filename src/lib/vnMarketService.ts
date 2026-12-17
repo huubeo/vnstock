@@ -4,7 +4,12 @@ import {
   StockSeed,
   VN_STOCK_UNIVERSE,
 } from "@/data/vnUniverse";
-import { getPriceState } from "@/lib/formatters";
+import {
+  formatTimeHM,
+  formatTimeHMS,
+  getPriceState,
+  getVNDateKey,
+} from "@/lib/formatters";
 import {
   CandlePoint,
   DerivativesState,
@@ -14,6 +19,190 @@ import {
   Timeframe,
   WhaleOrder,
 } from "@/types/market";
+
+const WHALE_SCAN_PRIORITY_SYMBOLS = [
+  "SSI", "TCB", "FPT", "HDB", "VNM", "ACB", "BID", "VIC", "VHM", "HPG",
+  "MWG", "VCB", "MBB", "CTG", "STB", "VPB", "SHB", "VCI", "VND", "VIX",
+  "PNJ", "GEX", "GEE", "NVB", "NVL", "DIG", "DXG", "PDR", "KBC", "DGC",
+  "BSR", "PVS", "PVD", "GAS", "PLX", "VJC", "HVN", "LPB", "EIB", "TPB",
+  "VIB", "MSN", "GVR", "GMD", "HAH", "CTR", "VRE", "HCM", "MBS", "SHS",
+];
+
+let whalesCache: {
+  at: number;
+  sessionDate: string;
+  source: "LIVE_1M" | "MOCK_SIMULATOR";
+  orders: WhaleOrder[];
+} | null = null;
+
+interface VpsHistoryResponse {
+  s?: string;
+  t?: number[];
+  o?: number[];
+  h?: number[];
+  l?: number[];
+  c?: number[];
+  v?: number[];
+}
+
+async function fetchVps1mHistory(symbol: string, from: number, to: number): Promise<VpsHistoryResponse | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+  try {
+    const url = `https://histdatafeed.vps.com.vn/tradingview/history?symbol=${encodeURIComponent(
+      symbol
+    )}&resolution=1&from=${from}&to=${to}`;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as VpsHistoryResponse;
+    if (json && json.s === "ok" && Array.isArray(json.t) && json.t.length > 0) {
+      return json;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function scanRealWhales1M(extraSymbols: string[] = []): Promise<{
+  orders: WhaleOrder[];
+  source: "LIVE_1M" | "MOCK_SIMULATOR";
+  sessionDate: string;
+  scannedCount: number;
+}> {
+  if (whalesCache && Date.now() - whalesCache.at < 15_000 && extraSymbols.length === 0) {
+    return {
+      orders: whalesCache.orders,
+      source: whalesCache.source,
+      sessionDate: whalesCache.sessionDate,
+      scannedCount: WHALE_SCAN_PRIORITY_SYMBOLS.length,
+    };
+  }
+
+  const symbolSet = new Set<string>([...extraSymbols.map((s) => s.toUpperCase()), ...WHALE_SCAN_PRIORITY_SYMBOLS]);
+  const symbols = Array.from(symbolSet).slice(0, 52);
+
+  const to = Math.floor(Date.now() / 1000);
+  // Look back 4 days so weekends / pre-open still show the latest full VN trading session
+  const from = to - 4 * 86400;
+
+  const rawBySymbol: { symbol: string; data: VpsHistoryResponse }[] = [];
+  const batchSize = 16;
+  for (let i = 0; i < symbols.length; i += batchSize) {
+    const batch = symbols.slice(i, i + batchSize);
+    const results = await Promise.all(
+      batch.map(async (sym) => {
+        const data = await fetchVps1mHistory(sym, from, to);
+        return data ? { symbol: sym, data } : null;
+      })
+    );
+    for (const r of results) {
+      if (r) rawBySymbol.push(r);
+    }
+  }
+
+  if (rawBySymbol.length === 0) {
+    const fallbackStocks = generateSimulatedStocks();
+    const fallbackOrders = generateInitialWhales(fallbackStocks);
+    return {
+      orders: fallbackOrders,
+      source: "MOCK_SIMULATOR",
+      sessionDate: getVNDateKey(),
+      scannedCount: 0,
+    };
+  }
+
+  // Find the most recent Vietnam trading date (GMT+7) present across returned 1m bars
+  let latestTimestamp = 0;
+  for (const entry of rawBySymbol) {
+    const tsArr = entry.data.t;
+    if (tsArr && tsArr.length > 0) {
+      const lastT = tsArr[tsArr.length - 1];
+      if (lastT > latestTimestamp) latestTimestamp = lastT;
+    }
+  }
+
+  const latestSessionDate = latestTimestamp > 0 ? getVNDateKey(new Date(latestTimestamp * 1000)) : getVNDateKey();
+  const orders: WhaleOrder[] = [];
+
+  for (const { symbol, data } of rawBySymbol) {
+    const tArr = data.t ?? [];
+    const oArr = data.o ?? [];
+    const hArr = data.h ?? [];
+    const lArr = data.l ?? [];
+    const cArr = data.c ?? [];
+    const vArr = data.v ?? [];
+
+    for (let i = 0; i < tArr.length; i++) {
+      const tsMs = tArr[i] * 1000;
+      const d = new Date(tsMs);
+      if (getVNDateKey(d) !== latestSessionDate) continue;
+
+      const close = Number(cArr[i]);
+      const open = Number(oArr[i]);
+      const high = Number(hArr[i]);
+      const low = Number(lArr[i]);
+      const vol = Number(vArr[i]);
+      if (!Number.isFinite(close) || !Number.isFinite(vol) || close <= 0 || vol <= 0) continue;
+
+      const valueBillion = (vol * close) / 1_000_000;
+      if (valueBillion < 3.0) continue;
+
+      let side: "BUY" | "SELL";
+      if (close > open) {
+        side = "BUY";
+      } else if (close < open) {
+        side = "SELL";
+      } else if (i > 0 && Number.isFinite(Number(cArr[i - 1])) && close !== Number(cArr[i - 1])) {
+        side = close > Number(cArr[i - 1]) ? "BUY" : "SELL";
+      } else {
+        const mid = (high + low) / 2;
+        side = close >= mid ? "BUY" : "SELL";
+      }
+
+      orders.push({
+        id: `1m-${symbol}-${tArr[i]}`,
+        time: formatTimeHMS(d),
+        timestamp: tsMs,
+        symbol,
+        side,
+        volume: Math.round(vol),
+        price: Number(close.toFixed(2)),
+        valueBillion: Number(valueBillion.toFixed(2)),
+        isHuge500k: vol >= 500_000,
+      });
+    }
+  }
+
+  orders.sort((a, b) => {
+    if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+    return b.valueBillion - a.valueBillion;
+  });
+
+  const sliced = orders.slice(0, 150);
+  whalesCache = {
+    at: Date.now(),
+    sessionDate: latestSessionDate,
+    source: "LIVE_1M",
+    orders: sliced,
+  };
+
+  return {
+    orders: sliced,
+    source: "LIVE_1M",
+    sessionDate: latestSessionDate,
+    scannedCount: rawBySymbol.length,
+  };
+}
 
 // Deterministic pseudo-random helper so SSR & simulator stay smooth and realistic
 function seededNoise(seedStr: string, salt = 0): number {
@@ -296,14 +485,9 @@ function generateInitialWhales(stocks: StockQuote[]): WhaleOrder[] {
   for (let i = 0; i < 16; i++) {
     const stock = liquid[i % liquid.length];
     const n = seededNoise(stock.symbol, 200 + i);
-    const ts = now - i * 28000 - Math.round(n * 15000);
+    const ts = now - i * 60000;
     const d = new Date(ts);
-    const time = d.toLocaleTimeString("vi-VN", {
-      hour12: false,
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
+    const time = formatTimeHMS(d);
 
     const side: "BUY" | "SELL" =
       stock.changePct >= 0
@@ -357,17 +541,13 @@ function buildDerivativesState(liveF1m?: VpsBoardItem | null): DerivativesState 
   const contractVolume =
     liveF1m?.lot && liveF1m.lot > 0 ? liveF1m.lot : 124500 + Math.round((Date.now() / 3000) % 5000);
 
-  // Build 24 intraday wave points
+  // Build 24 intraday wave points in GMT+7
   const intradayWave = [];
   const now = Date.now();
   let cursor = refPrice - 0.8;
   for (let i = 23; i >= 0; i--) {
     const t = new Date(now - i * 60_000);
-    const label = t.toLocaleTimeString("vi-VN", {
-      hour12: false,
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const label = formatTimeHM(t);
     const waveDelta = Math.sin(i * 0.55) * 1.1 + (23 - i) * ((price - refPrice) / 24);
     cursor = i === 0 ? price : Number((refPrice + waveDelta).toFixed(1));
     intradayWave.push({ time: label, value: cursor });
@@ -450,6 +630,8 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
         });
 
         const universeBreadth = computeBreadth(stocks);
+        // Use cached real 1M whales if already warm; otherwise client fetches /api/whales immediately
+        const cachedWhales = whalesCache && Date.now() - whalesCache.at < 60_000 ? whalesCache.orders : [];
         return {
           timestamp: new Date().toISOString(),
           source: "LIVE_API",
@@ -458,7 +640,7 @@ export async function getMarketSnapshot(preferMock = false): Promise<MarketSnaps
           universeBreadth,
           fullMarketBreadth: extrapolateFullMarketBreadth(universeBreadth),
           derivatives: buildDerivativesState(derivChunk[0]),
-          whales: generateInitialWhales(stocks),
+          whales: cachedWhales,
         };
       }
     } catch {

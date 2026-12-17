@@ -1,12 +1,12 @@
 "use client";
 
 import React, { useMemo, useRef, useState } from "react";
-import { Download, GripHorizontal, Minus, Trash2, X } from "lucide-react";
+import { Download, GripHorizontal, Loader2, Minus, RefreshCw, Trash2, X } from "lucide-react";
 import { StockQuote, WhaleOrder } from "@/types/market";
 import {
   formatBillion,
   formatPrice,
-  formatVolume,
+  formatVolumePrecise,
   getStateTextClass,
   getStockState,
 } from "@/lib/formatters";
@@ -14,6 +14,10 @@ import {
 interface WhaleCockpitProps {
   orders: WhaleOrder[];
   stockMap: Map<string, StockQuote>;
+  whaleSource: "LIVE_1M" | "MOCK_SIMULATOR";
+  sessionDate?: string;
+  isLoading?: boolean;
+  onRefresh?: () => void;
   onClear: () => void;
   onClose: () => void;
   onSelectStock: (symbol: string) => void;
@@ -27,6 +31,10 @@ type WhaleSort = "NEWEST" | "SYM" | "VOL" | "PRICE" | "VALUE";
 export default function WhaleCockpit({
   orders,
   stockMap,
+  whaleSource,
+  sessionDate,
+  isLoading,
+  onRefresh,
   onClear,
   onClose,
   onSelectStock,
@@ -135,7 +143,7 @@ export default function WhaleCockpit({
     <div
       style={{ left: pos.x, top: pos.y, zIndex }}
       onMouseDown={onFocus}
-      className="fixed w-[380px] max-w-[94vw] rounded-2xl border border-cyan-500/45 bg-[#0a1222]/95 backdrop-blur-xl shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden"
+      className="fixed w-[410px] max-w-[94vw] rounded-2xl border border-cyan-500/45 bg-[#0a1222]/95 backdrop-blur-xl shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden"
     >
       {/* Draggable Header */}
       <div
@@ -144,18 +152,35 @@ export default function WhaleCockpit({
         onPointerUp={handlePointerUp}
         className="flex cursor-grab active:cursor-grabbing items-center justify-between border-b border-slate-700/70 bg-slate-900/90 px-3 py-2 select-none"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <GripHorizontal className="h-3.5 w-3.5 text-slate-500" />
           <span className="h-2 w-2 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
           <span className="text-xs font-extrabold tracking-wide text-white">
             CÁ MẬP WHALE (&gt; 3 TỶ)
           </span>
-          <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[9px] font-bold text-cyan-300 border border-cyan-500/35">
-            DÒNG TIỀN LỚN
+          <span
+            title={sessionDate ? `Phiên giao dịch ${sessionDate} (GMT+7)` : "Giờ Việt Nam (GMT+7)"}
+            className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-bold border ${
+              whaleSource === "LIVE_1M"
+                ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                : "bg-cyan-500/20 text-cyan-300 border-cyan-500/35"
+            }`}
+          >
+            {whaleSource === "LIVE_1M" ? "1M REALTIME" : "SIMULATOR"}
           </span>
         </div>
 
         <div className="flex items-center gap-1">
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="flex h-6 w-6 items-center justify-center rounded-md border border-slate-700/70 bg-slate-800/80 text-cyan-300 hover:border-cyan-400"
+              title="Quét lại nến 1M từ VPS"
+            >
+              <RefreshCw className={`h-3 w-3 ${isLoading ? "animate-spin" : ""}`} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setMinimized((m) => !m)}
@@ -278,18 +303,23 @@ export default function WhaleCockpit({
 
           {/* Tape Table */}
           <div className="mt-2 overflow-hidden rounded-lg border border-slate-800/90 bg-slate-950/60">
-            <div className="grid grid-cols-[58px_48px_1fr_52px_68px] border-b border-slate-800 bg-slate-900/80 px-2 py-1 font-mono text-[9px] font-bold text-slate-400">
-              <span>GIỜ</span>
+            <div className="grid grid-cols-[62px_52px_1fr_54px_74px] border-b border-slate-800 bg-slate-900/80 px-2 py-1 font-mono text-[9px] font-bold text-slate-400">
+              <span>GIỜ (VN)</span>
               <span>MÃ</span>
               <span>LỆNH KHỚP</span>
               <span className="text-right">GIÁ</span>
               <span className="text-right">GIÁ TRỊ</span>
             </div>
 
-            <div className="max-h-[300px] divide-y divide-slate-800/60 overflow-y-auto">
-              {filteredAndSorted.length === 0 ? (
+            <div className="max-h-[340px] space-y-1 overflow-y-auto p-1.5">
+              {isLoading && filteredAndSorted.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 py-10 text-xs text-cyan-300">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Đang quét nến 1M từ VPS (GMT+7)...
+                </div>
+              ) : filteredAndSorted.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-500">
-                  Đang quét lệnh cá mập (&gt; 3 Tỷ)...
+                  Chưa ghi nhận lệnh cá mập (&gt; 3 Tỷ) trong bộ lọc này.
                 </div>
               ) : (
                 filteredAndSorted.map((order) => {
@@ -305,13 +335,21 @@ export default function WhaleCockpit({
                       key={order.id}
                       type="button"
                       onClick={() => onSelectStock(order.symbol)}
-                      className="grid w-full grid-cols-[58px_48px_1fr_52px_68px] items-center px-2 py-1.5 text-left font-mono text-[10px] hover:bg-slate-800/60 transition"
+                      className={`grid w-full grid-cols-[62px_52px_1fr_54px_74px] items-center rounded-lg border px-2 py-1.5 text-left font-mono text-[10.5px] transition ${
+                        isBuy
+                          ? "border-emerald-500/25 bg-emerald-950/20 hover:border-emerald-400/50 hover:bg-emerald-950/40"
+                          : "border-rose-500/25 bg-rose-950/20 hover:border-rose-400/50 hover:bg-rose-950/40"
+                      }`}
                     >
-                      <span className="text-slate-400">{order.time}</span>
-                      <span className={`font-extrabold ${symColor} hover:underline`}>
-                        {order.symbol}
+                      <span className="text-slate-400 text-[10px]">{order.time}</span>
+                      <span>
+                        <span
+                          className={`inline-block rounded border border-slate-700/80 bg-slate-900/90 px-1.5 py-0.2 font-extrabold ${symColor} hover:underline`}
+                        >
+                          {order.symbol}
+                        </span>
                       </span>
-                      <span className="flex items-center gap-1">
+                      <span className="flex items-center gap-1.5">
                         <span
                           className={`rounded px-1 py-0.2 text-[9px] font-extrabold ${
                             isBuy
@@ -319,20 +357,21 @@ export default function WhaleCockpit({
                               : "bg-rose-500/20 text-rose-300 border border-rose-500/35"
                           }`}
                         >
-                          {isBuy ? "MUA" : "BÁN"}
+                          {isBuy ? "▲ MUA" : "▼ BÁN"}
                         </span>
-                        <span className="text-slate-300">
-                          {formatVolume(order.volume)}
+                        <span className="font-bold text-slate-100">
+                          {formatVolumePrecise(order.volume)}
                         </span>
                       </span>
-                      <span
-                        className={`text-right font-semibold ${
-                          isBuy ? "text-emerald-300" : "text-rose-300"
-                        }`}
-                      >
+                      <span className="text-right font-semibold text-slate-200">
                         {formatPrice(order.price)}
                       </span>
-                      <span className="text-right font-bold text-amber-300">
+                      <span
+                        className={`text-right font-extrabold ${
+                          isBuy ? "text-emerald-400" : "text-rose-400"
+                        }`}
+                      >
+                        {isBuy ? "+" : "-"}
                         {order.valueBillion.toFixed(1)} Tỷ
                       </span>
                     </button>

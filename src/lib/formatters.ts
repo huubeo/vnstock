@@ -1,5 +1,7 @@
 import { MarketColorState, StockQuote } from "@/types/market";
 
+export const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
+
 export function getPriceState(
   price: number,
   refPrice: number,
@@ -51,7 +53,7 @@ export function getStatePillClasses(state: MarketColorState): string {
 
 export function formatPrice(price: number): string {
   if (!Number.isFinite(price)) return "--";
-  return price >= 100 ? price.toFixed(1) : price.toFixed(2);
+  return price.toFixed(2);
 }
 
 export function formatSignedPct(pct: number): string {
@@ -73,20 +75,43 @@ export function formatVolume(vol: number): string {
   return String(Math.round(vol));
 }
 
+export function formatVolumePrecise(vol: number): string {
+  if (!Number.isFinite(vol) || vol <= 0) return "0";
+  if (vol >= 1_000_000) return `${(vol / 1_000_000).toFixed(2)}M`;
+  if (vol >= 1_000) return `${(vol / 1_000).toFixed(1)}K`;
+  return String(Math.round(vol));
+}
+
 export function formatBillion(val: number, signed = false): string {
   if (!Number.isFinite(val)) return "0 Tỷ";
   const sign = signed && val > 0 ? "+" : "";
   if (Math.abs(val) < 1 && Math.abs(val) > 0) {
     return `${sign}${Math.round(val * 1000)} Tr`;
   }
-  return `${sign}${val.toFixed(2)} Tỷ`;
+  return `${sign}${val.toFixed(1)} Tỷ`;
 }
 
 export function formatTimeHMS(date: Date = new Date()): string {
   return date.toLocaleTimeString("vi-VN", {
+    timeZone: VN_TIMEZONE,
     hour12: false,
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+export function formatTimeHM(date: Date = new Date()): string {
+  return date.toLocaleTimeString("vi-VN", {
+    timeZone: VN_TIMEZONE,
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function getVNDateKey(date: Date = new Date()): string {
+  return date.toLocaleDateString("en-CA", {
+    timeZone: VN_TIMEZONE,
+  }); // YYYY-MM-DD in GMT+7
 }
